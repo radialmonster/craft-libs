@@ -47,6 +47,78 @@ pub(crate) const HIGH_EFFICIENCY: &str =
 const NRW_DATA: u16 = 0x0014;
 const NRW_BLACK_AT: usize = 0x20;
 
+/// Older Nikon notes omit WB_RBLevels. See docs/nikon-white-balance.md for
+/// the independent layout measurements and the 0205 mask derivation.
+fn as_shot(m: &makernote::MakerNote) -> Option<[f32; 3]> {
+    let gains = |r: f64, b: f64| (r > 0.1 && r < 10.0 && b > 0.1 && b < 10.0).then_some([r as f32, 1.0, b as f32]);
+    if let Some(v) = m.ifd.f64s(WB_RB_LEVELS)
+        && let [r, b, ..] = v.as_slice()
+        && let Some(wb) = gains(*r, *b)
+    {
+        return Some(wb);
+    }
+    if let Some(block) = m.ifd.bytes(0x0097) {
+        let words = |at: usize| -> Option<[u16; 4]> {
+            let bytes: &[u8; 8] = block.get(at..at + 8)?.try_into().ok()?;
+            Some(std::array::from_fn(|i| m.order.u16([bytes[2 * i], bytes[2 * i + 1]])))
+        };
+        let (r, g, h, b) = match block.get(..4)? {
+            b"0100" => {
+                let [r, b, g, h] = words(72)?;
+                (r, g, h, b)
+            }
+            b"0102" => {
+                let [r, g, h, b] = words(10)?;
+                (r, g, h, b)
+            }
+            b"0103" => {
+                let [r, g, b, h] = words(20)?;
+                (r, g, h, b)
+            }
+            b"0205" => {
+                let [r, g, h, b] = unmask_levels(block, m.order)?;
+                (r, g, h, b)
+            }
+            _ => return None,
+        };
+        if g == 0 || h == 0 {
+            return None;
+        }
+        let green = (f64::from(g) + f64::from(h)) * 0.5;
+        return gains(f64::from(r) / green, f64::from(b) / green);
+    }
+    // The pre-NRW compact block has its own byte order and 8 fractional bits.
+    let block = m.ifd.bytes(NRW_DATA)?;
+    if block.len() != 2560 || !block.starts_with(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0]) {
+        return None;
+    }
+    let word = |i| f64::from(u16::from_be_bytes([block[i], block[i + 1]]));
+    gains(word(14) / 256., word(16) / 256.)
+}
+
+/// In version 0205 the XOR mask on the two zero-filled spans bracketing
+/// the levels has constant second differences modulo 256. Extrapolate
+/// from three bytes and require agreement at all nine remaining positions.
+fn unmask_levels(block: &[u8], order: ByteOrder) -> Option<[u16; 4]> {
+    if block.len() != 284 {
+        return None;
+    }
+    let mut mask = block[12];
+    let mut delta = block[13].wrapping_sub(mask);
+    let change = block[14].wrapping_sub(block[13]).wrapping_sub(delta);
+    let mut decoded = [0u8; 24];
+    for (out, byte) in decoded.iter_mut().zip(&block[12..36]) {
+        *out = byte ^ mask;
+        mask = mask.wrapping_add(delta);
+        delta = delta.wrapping_add(change);
+    }
+    if change == 0 || decoded[..6] != [0; 6] || decoded[18..] != [0; 6] {
+        return None;
+    }
+    let levels: &[u8; 8] = decoded[6..14].try_into().ok()?;
+    Some(std::array::from_fn(|i| order.u16([levels[2 * i], levels[2 * i + 1]])))
+}
+
 /// The NRW data block, when the maker note has one.
 fn nrw_data(mn: Option<&makernote::MakerNote>) -> Option<(&[u8], ByteOrder)> {
     let m = mn?;
@@ -327,11 +399,7 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode, limits: &Limits) -> Result<RawIma
             }
         },
     };
-    let wb = mn
-        .as_ref()
-        .and_then(|m| m.ifd.f64s(WB_RB_LEVELS))
-        .filter(|v| v.len() >= 2 && v[0] > 0.1 && v[1] > 0.1 && v[0] < 10.0 && v[1] < 10.0)
-        .map(|v| [v[0] as f32, 1.0, v[1] as f32]);
+    let wb = mn.as_ref().and_then(as_shot);
     // the converted CYGM data is already balanced
     let wb = if cygm { Some([1.0; 3]) } else { wb };
     let (cfa, assumed_cfa) = match (raw.u64s(t::CFA_REPEAT_PATTERN_DIM).as_deref(), raw.bytes(t::CFA_PATTERN_EP)) {
@@ -786,6 +854,68 @@ mod tests {
         }
         ifd0.add_sub_ifd(raw);
         TiffWriter::new(order, false).write(&[ifd0]).unwrap()
+    }
+
+    fn check_wb(order: ByteOrder, tag: u16, bytes: Vec<u8>, primary: bool, expected: Option<[f32; 3]>) {
+        let mut mn = IfdBuilder::new();
+        mn.set(tag, Value::Undefined(bytes));
+        if primary {
+            mn.set(WB_RB_LEVELS, Value::Rational(vec![(5, 4), (7, 4)]));
+        }
+        let file = nef_in(order, 1, 12, vec![vec![0; 32]], 4, 4, 4, Some(mn));
+        assert_eq!(crate::probe_info(&file).unwrap().wb_multipliers, expected);
+        assert_eq!(crate::decode(&file).unwrap().wb_multipliers, expected);
+    }
+
+    #[test]
+    fn legacy_color_balance_layouts() {
+        for order in [ByteOrder::Big, ByteOrder::Little] {
+            for (version, at, levels) in
+                [(b"0100", 72, [512u16, 384, 256, 256]), (b"0102", 10, [512, 254, 258, 384]), (b"0103", 20, [512, 256, 384, 256])]
+            {
+                let mut b = version.to_vec();
+                b.resize(at, 0);
+                for v in levels {
+                    b.extend(if order == ByteOrder::Big { v.to_be_bytes() } else { v.to_le_bytes() });
+                }
+                check_wb(order, 0x97, b.clone(), false, Some([2., 1., 1.5]));
+                check_wb(order, 0x97, b.clone(), true, Some([1.25, 1., 1.75]));
+                check_wb(order, 0x97, b[..b.len() - 1].to_vec(), false, None);
+                b[at..at + 2].fill(0);
+                check_wb(order, 0x97, b, false, None);
+            }
+        }
+        check_wb(ByteOrder::Big, 0x97, b"0206".repeat(100), false, None);
+    }
+
+    #[test]
+    fn masked_color_balance_requires_matching_padding() {
+        for (start, delta, change) in [(12u8, 43u8, 11u8), (243, 98, 199)] {
+            let mut b = b"0205".to_vec();
+            b.resize(284, 0);
+            b[18..26].copy_from_slice(&[2, 64, 1, 32, 1, 32, 1, 176]);
+            b[26..30].copy_from_slice(&[3, 3, 0, 1]);
+            for (i, v) in b[4..].iter_mut().enumerate() {
+                *v ^= (usize::from(start) + i * usize::from(delta) + i * (i + 1) / 2 * usize::from(change)) as u8;
+            }
+            check_wb(ByteOrder::Big, 0x97, b.clone(), false, Some([2., 1., 1.5]));
+            check_wb(ByteOrder::Big, 0x97, b[..32].to_vec(), false, None);
+            for at in [12, 17, 30, 35] {
+                let mut bad = b.clone();
+                bad[at] ^= 1;
+                check_wb(ByteOrder::Big, 0x97, bad, false, None);
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_compact_balance_is_big_endian_inside_little_endian_note() {
+        let mut b = vec![0; 2560];
+        b[12..20].copy_from_slice(&[2, 0, 2, 32, 1, 128, 1, 255]);
+        check_wb(ByteOrder::Little, NRW_DATA, b.clone(), false, Some([2.125, 1., 1.5]));
+        check_wb(ByteOrder::Little, NRW_DATA, b[..1280].to_vec(), false, None);
+        b[..4].copy_from_slice(b"NRW ");
+        check_wb(ByteOrder::Little, NRW_DATA, b, false, None);
     }
 
     #[test]
