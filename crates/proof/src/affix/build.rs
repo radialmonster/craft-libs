@@ -345,6 +345,7 @@ impl AffixDict {
             keepcase: rules.keepcase.and_then(id_of),
             need_affix: rules.need_affix.and_then(id_of),
             circumfix: rules.circumfix.and_then(id_of),
+            complex_prefixes: rules.complex_prefixes,
             full_strip: rules.full_strip,
             check_sharps: rules.check_sharps,
             flag_mode: mode,
@@ -529,6 +530,9 @@ impl AffixDict {
         };
         d.prefixes = build_rules(rules.prefixes, pfx_cont, &mut d)?;
         d.suffixes = build_rules(rules.suffixes, sfx_cont, &mut d)?;
+        if d.complex_prefixes {
+            std::mem::swap(&mut d.prefixes, &mut d.suffixes);
+        }
         d.flag_keys = flag_keys;
         d.index();
         Ok(d)

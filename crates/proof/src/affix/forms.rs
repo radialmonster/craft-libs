@@ -1,7 +1,7 @@
 //! Form generation: every word a stem accepts, within a work budget.
 
 use super::parse::non_empty;
-use super::{AffixDict, INNER_CHAIN, MAX_FORMS, MAX_FORMS_WORK, Rule, has};
+use super::{AffixDict, Edge, INNER_CHAIN, MAX_FORMS, MAX_FORMS_WORK, Rule, has};
 
 impl AffixDict {
     /// Every form of the stem `stem` (itself included), unsorted, possibly with repeats; at most
@@ -32,11 +32,11 @@ impl AffixDict {
         // Suffix forms a prefix may be added to: the form, whether its suffix is a circumfix one,
         // whether it needs another affix, and its continuation classes (which may allow a prefix
         // the stem doesn't).
-        let mut cross_sfx: Vec<(String, bool, bool, u32)> = Vec::new();
+        let mut cross_sfx: Vec<(String, bool, bool, [u32; 2])> = Vec::new();
         // Suffix forms queued with the continuation classes they carry, for chained expansion;
-        // each (form, classes) pair is expanded once.
-        let mut chain: Vec<(String, u32)> = Vec::new();
-        let mut queued: std::collections::HashSet<(String, u32)> = std::collections::HashSet::new();
+        // each (form, classes, cross permission) combination is expanded once.
+        let mut chain: Vec<(String, u32, bool)> = Vec::new();
+        let mut queued: std::collections::HashSet<(String, u32, bool)> = std::collections::HashSet::new();
         let mut work = 0usize;
         for r in &self.suffixes {
             if !has(f, r.flag) {
@@ -46,21 +46,17 @@ impl AffixDict {
             if work > limit {
                 return (out, work);
             }
-            if !r.cond_matches(stem, true) || self.cont_holds(r, self.only_in_compound) {
+            if self.cont_holds(r, self.only_in_compound) {
                 continue;
             }
-            let Some(base) = stem.strip_suffix(&*r.strip) else { continue };
-            if base.is_empty() && !self.full_strip {
-                continue;
-            }
-            let form = format!("{base}{}", r.add);
+            let Some(form) = self.apply_rule(r, stem, self.chain_edge()) else { continue };
             let circ = self.cont_holds(r, self.circumfix);
             if r.cross {
-                cross_sfx.push((form.clone(), circ, self.cont_holds(r, self.need_affix), r.cont));
+                cross_sfx.push((form.clone(), circ, self.cont_holds(r, self.need_affix), [r.cont, 0]));
             }
             // A circumfix suffix needs its prefix, so what it ends is never chained without one.
-            if r.cont != 0 && !circ && queued.insert((form.clone(), r.cont)) {
-                chain.push((form.clone(), r.cont));
+            if r.cont != 0 && !circ && queued.insert((form.clone(), r.cont, self.complex_prefixes && r.cross)) {
+                chain.push((form.clone(), r.cont, self.complex_prefixes && r.cross));
             }
             // A circumfix suffix or one that needs another affix is no word on its own.
             // (An empty form still feeds the cross products and chains above; it is no word.)
@@ -73,27 +69,28 @@ impl AffixDict {
         }
         // Continuation classes chain suffixes (`workable/B` → `workables`), up to [`MAX_CHAIN`]
         // suffixes in all — the same bound the checker walks.
-        'chain: for _ in 0..INNER_CHAIN {
+        for _ in 0..INNER_CHAIN {
             let level = std::mem::take(&mut chain);
             if level.is_empty() {
                 break;
             }
-            for (form, flags) in level {
+            for (form, flags, cross) in level {
                 for r in self.suffixes_with(flags).into_iter().filter_map(|i| self.suffixes.get(i as usize)) {
                     work += 1;
                     if work > limit {
-                        break 'chain;
+                        return (out, work);
                     }
-                    if !r.cond_matches(&form, true) || self.cont_holds(r, self.only_in_compound) {
+                    if self.cont_holds(r, self.only_in_compound) {
                         continue;
                     }
-                    let Some(base) = form.strip_suffix(&*r.strip) else { continue };
-                    if base.is_empty() && !self.full_strip {
-                        continue;
+                    let Some(next) = self.apply_rule(r, &form, self.chain_edge()) else { continue };
+                    // A suffix can cross both prefixes if both permit it.
+                    // Either continuation class can license the suffix.
+                    if cross && r.cross {
+                        cross_sfx.push((next.clone(), false, false, [flags, r.cont]));
                     }
-                    let next = format!("{base}{}", r.add);
-                    if r.cont != 0 && queued.insert((next.clone(), r.cont)) {
-                        chain.push((next.clone(), r.cont));
+                    if r.cont != 0 && queued.insert((next.clone(), r.cont, cross && r.cross)) {
+                        chain.push((next.clone(), r.cont, cross && r.cross));
                     }
                     // The outer suffix of a chain has an affix under it, so its NEEDAFFIX is met,
                     // and Hunspell ignores its CIRCUMFIX there (`workables` from `s/c`).
@@ -109,7 +106,11 @@ impl AffixDict {
             let circ = self.cont_holds(r, self.circumfix);
             let needs = self.cont_holds(r, self.need_affix);
             if on_stem && !circ && !needs {
-                out.extend(self.prefixed(r, stem));
+                work += 1;
+                if work > limit {
+                    return (out, work);
+                }
+                out.extend(self.apply_rule(r, stem, self.single_edge()).and_then(non_empty));
             }
             if r.cross {
                 // Every suffix form looked at counts against the work budget, matching or not.
@@ -120,10 +121,10 @@ impl AffixDict {
                     }
                     // The prefix's flag comes from the stem or the suffix's continuation classes;
                     // circumfix alike; not both in need of another affix.
-                    if !(on_stem || has(self.set(*s_cont), r.flag)) || *s_circ != circ || (needs && *s_needs) {
+                    if !(on_stem || s_cont.iter().any(|&id| has(self.set(id), r.flag))) || *s_circ != circ || (needs && *s_needs) {
                         continue;
                     }
-                    out.extend(self.prefixed(r, s));
+                    out.extend(self.apply_rule(r, s, self.single_edge()).and_then(non_empty));
                 }
             }
             if out.len() >= MAX_FORMS {
@@ -133,15 +134,12 @@ impl AffixDict {
         (out, work)
     }
 
-    /// `root` with the prefix rule `r` added, when the checker takes it back off: the rule's
-    /// condition holds for `root` (the stem, or a suffix form in a cross product), and something
-    /// stays after the strip unless `FULLSTRIP`.
-    fn prefixed(&self, r: &Rule, root: &str) -> Option<String> {
-        let rest = root.strip_prefix(&*r.strip)?;
-        if (rest.is_empty() && !self.full_strip) || !r.cond_matches(root, false) {
+    fn apply_rule(&self, r: &Rule, root: &str, edge: Edge) -> Option<String> {
+        let rest = edge.strip(root, &r.strip)?;
+        if (rest.is_empty() && !self.full_strip) || !r.cond_matches(root, edge) {
             return None;
         }
-        non_empty(format!("{}{rest}", r.add))
+        Some(edge.joined(rest, &r.add))
     }
 
     /// The suffix rules carrying any flag of the set `set`, in rule order.

@@ -231,6 +231,7 @@ pub(super) struct Rules {
     pub(super) keepcase: Option<FlagKey>,
     pub(super) need_affix: Option<FlagKey>,
     pub(super) circumfix: Option<FlagKey>,
+    pub(super) complex_prefixes: bool,
     pub(super) full_strip: bool,
     pub(super) check_sharps: bool,
     pub(super) iconv: Vec<(String, String)>,
@@ -442,6 +443,7 @@ pub(super) fn parse_aff(aff: &str, english: bool) -> Result<Rules, String> {
             }
             "NEEDAFFIX" => r.need_affix = Some(r.one_flag(at(1)).map_err(|e| format!("line {}: {dir} needs one flag: {e}", n + 1))?),
             "CIRCUMFIX" => r.circumfix = Some(r.one_flag(at(1)).map_err(|e| format!("line {}: {dir} needs one flag: {e}", n + 1))?),
+            "COMPLEXPREFIXES" => r.complex_prefixes = true,
             "FULLSTRIP" => r.full_strip = true,
             "CHECKSHARPS" => r.check_sharps = true,
             "FLAG" => r.set_mode(at(1)).map_err(|e| format!("line {}: {e}", n + 1))?,

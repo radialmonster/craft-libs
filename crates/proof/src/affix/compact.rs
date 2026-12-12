@@ -42,6 +42,9 @@ impl AffixDict {
             self.flags.iter().chain(self.cpd_sets.values()).chain(self.homonyms.values().flatten()).any(|&id| self.set(id).contains(&flag))
                 || self.prefixes.iter().chain(&self.suffixes).any(|r| r.flag == flag || self.set(r.cont).contains(&flag))
         };
+        if self.complex_prefixes {
+            out.push_str("COMPLEXPREFIXES\n");
+        }
         if self.full_strip {
             out.push_str("FULLSTRIP\n");
         }
@@ -95,7 +98,8 @@ impl AffixDict {
             c.write(&mut out, &|k, out: &mut String| self.flag_mode.write(std::iter::once(k), out));
         }
         let z = |s: &str| if s.is_empty() { "0".to_string() } else { s.to_string() };
-        for (kind, rules) in [("PFX", &self.prefixes), ("SFX", &self.suffixes)] {
+        let (prefixes, suffixes) = if self.complex_prefixes { (&self.suffixes, &self.prefixes) } else { (&self.prefixes, &self.suffixes) };
+        for (kind, rules) in [("PFX", prefixes), ("SFX", suffixes)] {
             for r in rules {
                 let y = if r.cross { "Y" } else { "N" };
                 // Continuation classes ride on the appended field, as in the `.aff` source.
@@ -170,6 +174,7 @@ impl AffixDict {
                 "FLAG" => rules.set_mode(at(1)).map_err(|e| format!("affix dictionary: {e}"))?,
                 "TRY" => rules.try_chars = cap_try(at(1)),
                 "KEY" => rules.key = at(1).to_string(),
+                "COMPLEXPREFIXES" => rules.complex_prefixes = true,
                 "FULLSTRIP" => rules.full_strip = true,
                 "CHECKSHARPS" => rules.check_sharps = true,
                 directive @ ("FORBIDDENWORD" | "NOSUGGEST" | "SUBSTANDARD" | "KEEPCASE" | "ONLYINCOMPOUND" | "NEEDAFFIX" | "CIRCUMFIX") => {

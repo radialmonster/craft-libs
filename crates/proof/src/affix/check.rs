@@ -43,6 +43,15 @@ fn compound_matches<'a>(rule: &[(Option<u16>, Repeat)], part: &mut impl FnMut(us
     false
 }
 
+/// A continuation class may supply the opposite affix's flag, but the
+/// remaining rules must still permit a cross product.
+#[derive(Clone, Copy)]
+enum Cross<'a> {
+    None,
+    Licensed,
+    Needs(&'a FlagProbe<'a>),
+}
+
 impl AffixDict {
     /// What lookups exclude: forbidden words, and NOSUGGEST and SUBSTANDARD stems too for
     /// suggestions.
@@ -137,10 +146,14 @@ impl AffixDict {
     /// and followed once, not once per rule: the answer is the same, but thousands of rules of one
     /// flag cost one walk, not one each (#3613).
     ///
-    /// With `pfx` set (a prefix was taken off: the flags of the prefixes that could be it), every
+    /// In a cross product (a prefix was taken off: the flags of the prefixes that could be it), every
     /// rule on the way must allow cross products and one prefix's flag must come from the stem or
     /// a continuation class on the way (`meg` + `épít` + `és` + `e`).
-    fn form_has_flag(&self, w: &str, flags: &[u16], depth: u8, pfx: Option<&FlagProbe>, excluded: Excluded, steps: &Steps) -> bool {
+    fn form_has_flag(&self, w: &str, flags: &[u16], depth: u8, cross: Cross<'_>, excluded: Excluded, steps: &Steps) -> bool {
+        let pfx = match cross {
+            Cross::Needs(probe) => Some(probe),
+            _ => None,
+        };
         let fits = |f: &[u16]| steps.scan(f.len()) && intersects(f, flags) && pfx.is_none_or(|p| p.meets(f));
         if if pfx.is_some() { self.homonym_meets(w, excluded, fits) } else { self.stem_flags_except(w, excluded).is_some_and(fits) } {
             return true;
@@ -161,9 +174,7 @@ impl AffixDict {
         }
         let probe = FlagProbe::new(flags);
         let mut seen: FxMap<u32, bool> = FxMap::default();
-        let cuts = std::iter::once(w.len()).chain(w.char_indices().rev().map(|(i, _)| i).filter(|&i| i > 0 || self.full_strip));
-        for b in cuts.take(self.max_sfx_chars + 1) {
-            let (Some(base), Some(add)) = (w.get(..b), w.get(b..)) else { continue };
+        for (base, add) in self.chain_splits(w) {
             // Each split is a lookup of its appended text.
             if !steps.scan(add.len()) {
                 return false;
@@ -174,24 +185,23 @@ impl AffixDict {
                     return false;
                 }
                 root.clear();
-                root.push_str(base);
-                root.push_str(&g.strip);
+                self.chain_edge().append_to(&mut root, base, &g.strip);
                 inner.clear();
                 met.clear();
                 for r in g.cont_rules.iter().filter_map(|&i| self.suffixes.get(i as usize)) {
                     let cont = self.set(r.cont);
                     let meets = *seen.entry(r.cont).or_insert_with(|| steps.scan(cont.len()) && probe.meets(cont));
                     if meets
-                        && (pfx.is_none() || r.cross)
+                        && (matches!(cross, Cross::None) || r.cross)
                         && !self.cont_holds(r, self.circumfix)
                         && !self.cont_holds(r, self.only_in_compound)
                         && steps.cond(r)
-                        && r.cond_matches(&root, true)
+                        && r.cond_matches(&root, self.chain_edge())
                     {
                         if pfx.is_some_and(|p| steps.scan(cont.len()) && p.meets(cont)) { met.push(r.flag) } else { inner.push(r.flag) }
                     }
                 }
-                for (list, p) in [(&mut inner, pfx), (&mut met, None)] {
+                for (list, p) in [(&mut inner, cross), (&mut met, Cross::Licensed)] {
                     list.sort_unstable();
                     list.dedup();
                     if !list.is_empty() && self.form_has_flag(&root, list, depth - 1, p, excluded, steps) {
@@ -316,10 +326,11 @@ impl AffixDict {
         }
         // The prefix rules whose appended text starts `w`, found by that text (one hash lookup per
         // length) rather than by trying every rule.
-        let ends = std::iter::once(0).chain(w.char_indices().map(|(i, c)| i + c.len_utf8()));
-        let rules = ends
+        let rules = self
+            .single_edge()
+            .splits(w)
             .take(self.max_pfx_chars + 1)
-            .filter_map(|b| self.pfx_index.get(w.get(..b)?))
+            .filter_map(|(_, add)| self.pfx_index.get(add))
             .flatten()
             .filter_map(|&i| self.prefixes.get(i as usize));
         // What each rule leaves: (root, circumfix, needs another affix, cross, flag). The rules
@@ -329,12 +340,12 @@ impl AffixDict {
             if !steps.spend(1 + r.cond.len()) {
                 return false;
             }
-            let Some(rest) = w.strip_prefix(&*r.add) else { continue };
+            let Some(rest) = self.single_edge().strip(w, &r.add) else { continue };
             if (rest.is_empty() && !self.full_strip) || self.cont_holds(r, self.only_in_compound) {
                 continue;
             }
-            let root = format!("{}{rest}", r.strip);
-            if r.cond_matches(&root, false) {
+            let root = self.single_edge().joined(rest, &r.strip);
+            if r.cond_matches(&root, self.single_edge()) {
                 // A circumfix prefix works only with its suffix, and one that needs another
                 // affix only with a suffix too.
                 taken.push((root, self.cont_holds(r, self.circumfix), self.cont_holds(r, self.need_affix), r.cross, r.flag));
@@ -367,7 +378,7 @@ impl AffixDict {
                     return true;
                 }
                 plain.retain(|&f| self.is_cont_flag(f));
-                if !plain.is_empty() && self.form_has_flag(root, &plain, INNER_CHAIN, None, excluded, steps) {
+                if !plain.is_empty() && self.form_has_flag(root, &plain, INNER_CHAIN, Cross::None, excluded, steps) {
                     return true;
                 }
             }
@@ -437,11 +448,8 @@ impl AffixDict {
         let mut root = String::with_capacity(w.len() + 8);
         let mut flags: Vec<u16> = Vec::new();
         let mut met: Vec<u16> = Vec::new();
-        // Each split point from the end: the appended string is `w[b..]`, at most the longest
-        // suffix, and something must stay before it.
-        let cuts = std::iter::once(w.len()).chain(w.char_indices().rev().map(|(i, _)| i).filter(|&i| i > 0 || self.full_strip));
-        for b in cuts.take(self.max_sfx_chars + 1) {
-            let (Some(base), Some(add)) = (w.get(..b), w.get(b..)) else { continue };
+        // Try only as many characters as the longest chainable affix.
+        for (base, add) in self.chain_splits(w) {
             // Each split is a lookup of its appended text.
             if !steps.scan(add.len()) {
                 return false;
@@ -452,8 +460,7 @@ impl AffixDict {
                     return false;
                 }
                 root.clear();
-                root.push_str(base);
-                root.push_str(&g.strip);
+                self.chain_edge().append_to(&mut root, base, &g.strip);
                 let rules = || g.rules.iter().filter_map(|&i| self.suffixes.get(i as usize));
                 // The stem path: `root` is a stem carrying the rule's flag (and the prefix's,
                 // when a cross product is being checked).
@@ -468,7 +475,7 @@ impl AffixDict {
                                 && (need.is_none() || r.cross)
                                 && fits(r)
                                 && steps.cond(r)
-                                && r.cond_matches(&root, true)
+                                && r.cond_matches(&root, self.chain_edge())
                         })
                 };
                 if if need.is_some() {
@@ -495,12 +502,13 @@ impl AffixDict {
                             && (need.is_none() || r.cross)
                             && !self.cont_holds(r, self.only_in_compound)
                             && steps.cond(r)
-                            && r.cond_matches(&root, true)
+                            && r.cond_matches(&root, self.chain_edge())
                     }) {
                         let cont = self.set(r.cont);
                         if need.is_some_and(|n| steps.scan(cont.len()) && n.meets(cont)) { met.push(r.flag) } else { flags.push(r.flag) }
                     }
-                    for (list, p) in [(&mut flags, need), (&mut met, None)] {
+                    let cross = need.map_or(Cross::None, Cross::Needs);
+                    for (list, p) in [(&mut flags, cross), (&mut met, Cross::Licensed)] {
                         list.sort_unstable();
                         list.dedup();
                         if !list.is_empty() && self.form_has_flag(&root, list, INNER_CHAIN, p, excluded, steps) {

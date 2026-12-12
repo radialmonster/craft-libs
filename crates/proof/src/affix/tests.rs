@@ -84,6 +84,119 @@ fn continuation_chains_stop_at_two_suffixes() {
 }
 
 #[test]
+fn complex_prefixes_chain_on_the_left_and_keep_words_in_reading_order() {
+    // Synthetic Unicode stems, a replacement prefix, and a second prefix licensed
+    // only by the first. The last suffix may not chain in this mode.
+    let aff = "SET UTF-8
+COMPLEXPREFIXES
+PFX A Y 1
+PFX A ک دە/B ک[او]
+PFX B Y 1
+PFX B 0 نا/C دە
+PFX C Y 1
+PFX C 0 ز .
+SFX S Y 1
+SFX S 0 م/T ر
+SFX T Y 1
+SFX T 0 ی .
+";
+    let d = AffixDict::from_hunspell(aff, "3\nکار/AS\nکیر/AS\nبەر/S\n", &[]).unwrap();
+    for dict in [&d, &AffixDict::from_bytes(&d.to_bytes().unwrap()).unwrap()] {
+        let mut budget = 1;
+        assert_eq!(dict.forms_spending("کار", &mut budget), ["کار", "دەار"]);
+        assert_eq!(budget, 0);
+        let forms = dict.forms("کار");
+        for word in ["کار", "دەار", "نادەار", "کارم", "دەارم", "نادەارم"] {
+            assert!(dict.contains(word), "missing {word}");
+            assert!(forms.iter().any(|f| f == word), "not generated: {word}");
+        }
+        for word in ["ناکار", "زنادەار", "دەیر", "کارمی", "نادەارمی", "دەبەر", "راک"] {
+            assert!(!dict.contains(word), "unexpected {word}");
+            assert!(!forms.iter().any(|f| f == word), "generated {word}");
+        }
+        assert!(dict.stems_with_prefix("کا").eq(["کار"]));
+    }
+}
+
+#[test]
+fn complex_prefixes_respect_compound_edges() {
+    let aff = "COMPLEXPREFIXES
+COMPOUNDFLAG X
+PFX A Y 1
+PFX A 0 re/B .
+PFX B Y 1
+PFX B 0 un .
+SFX S Y 1
+SFX S 0 s .
+";
+    let d = AffixDict::from_hunspell(aff, "2\nfoo/AXS\nbar/X\n", &[]).unwrap();
+    for word in ["refoobar", "unrefoobar", "barfoos"] {
+        assert!(d.contains(word), "missing {word}");
+    }
+    for word in ["barrefoo", "barunrefoo", "foosbar"] {
+        assert!(!d.contains(word), "unexpected {word}");
+    }
+}
+
+#[test]
+fn complex_prefixes_require_continuation_and_cross_permission() {
+    let aff = "FLAG num
+COMPLEXPREFIXES
+PFX 1 Y 1
+PFX 1 0 re/2,3 .
+PFX 2 Y 1
+PFX 2 0 un .
+SFX 3 Y 1
+SFX 3 0 s .
+";
+    for (rules, combined) in [(aff.to_owned(), true), (aff.replace("2 Y", "2 N"), false), (aff.replace("1 Y", "1 N"), false)] {
+        let d = AffixDict::from_hunspell(&rules, "1\nfoo/1\n", &[]).unwrap();
+        assert!(d.contains("unrefoo"));
+        assert!(!d.contains("unfoo"));
+        assert!(!d.contains("foos"));
+        assert_eq!(d.contains("unrefoos"), combined);
+        assert_eq!(d.forms("foo").iter().any(|f| f == "unrefoos"), combined);
+    }
+    let ordinary = AffixDict::from_hunspell(&aff.replace("COMPLEXPREFIXES", ""), "1\nfoo/1\n", &[]).unwrap();
+    assert!(ordinary.contains("refoo"));
+    assert!(!ordinary.contains("unrefoo"));
+}
+
+#[test]
+fn licensing_a_suffix_on_the_outer_prefix_does_not_bypass_inner_cross_permission() {
+    let aff = "COMPLEXPREFIXES
+PFX A N 1
+PFX A 0 re/B .
+PFX B Y 1
+PFX B 0 un/S .
+SFX S Y 1
+SFX S 0 s .
+";
+    for (rules, allowed) in [(aff.to_owned(), false), (aff.replace("A N", "A Y"), true)] {
+        let d = AffixDict::from_hunspell(&rules, "1\nfoo/A\n", &[]).unwrap();
+        assert!(d.contains("unrefoo"));
+        assert_eq!(d.contains("unrefoos"), allowed);
+        assert_eq!(d.forms("foo").iter().any(|f| f == "unrefoos"), allowed);
+    }
+}
+
+#[test]
+fn ordinary_suffix_chains_also_keep_cross_permission_after_a_flag_match() {
+    let aff = "SFX A N 1
+SFX A 0 able/B .
+SFX B Y 1
+SFX B 0 s/P .
+PFX P Y 1
+PFX P 0 un .
+";
+    for (rules, allowed) in [(aff.to_owned(), false), (aff.replace("A N", "A Y"), true)] {
+        let d = AffixDict::from_hunspell(&rules, "1\nwork/A\n", &[]).unwrap();
+        assert!(d.contains("workables"));
+        assert_eq!(d.contains("unworkables"), allowed);
+    }
+}
+
+#[test]
 fn flag_aliases_stand_for_flag_sets() {
     // `AF`: `/1` in the `.dic` and in a continuation class means the first alias's flags.
     // Morphological aliases (`AM`) and the fields after a stem are skipped.

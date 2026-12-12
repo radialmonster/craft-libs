@@ -383,10 +383,12 @@ impl AffixDict {
 
     /// Where the analysis `an` lets its piece sit in a compound, if anywhere.
     fn info(&self, c: &Compounding, an: &Analysis) -> Option<Info> {
+        // Compound position and syllable rules refer to physical word ends.
+        let (prefix, suffix) = if self.complex_prefixes { (an.sfx, an.pfx) } else { (an.pfx, an.sfx) };
         let sets = [Some(an.set), an.pfx.map(|r| self.set(r.cont)), an.sfx.map(|r| self.set(r.cont)), an.inner.map(|r| self.set(r.cont))];
         let carries = |f: Option<u16>| f.is_some_and(|f| sets.iter().flatten().any(|s| has(s, f)));
         // COMPOUNDFORBIDFLAG on a prefix: no part anywhere (`bar|defoo` is wrong in the CLI).
-        if an.pfx.is_some_and(|r| self.cont_holds(r, c.forbid)) {
+        if prefix.is_some_and(|r| self.cont_holds(r, c.forbid)) {
             return None;
         }
         let mut pos = 0;
@@ -400,10 +402,10 @@ impl AffixDict {
         }
         // A prefix without COMPOUNDPERMITFLAG: any part but the last (`foo|unfoo|bar` is right
         // in the CLI, `foo|unfoo` wrong).
-        if an.pfx.is_some_and(|r| !self.cont_holds(r, c.permit)) {
+        if prefix.is_some_and(|r| !self.cont_holds(r, c.permit)) {
             pos &= !LAST;
         }
-        if let Some(r) = an.sfx {
+        if let Some(r) = suffix {
             if !self.cont_holds(r, c.permit) {
                 pos &= LAST;
             }
@@ -412,7 +414,7 @@ impl AffixDict {
             }
         }
         if an.inner.is_some() {
-            pos &= LAST;
+            pos &= if self.complex_prefixes { FIRST } else { LAST };
         }
         if carries(c.forbid) {
             pos &= LAST;
@@ -433,12 +435,12 @@ impl AffixDict {
         let force = c.force_ucase.is_some_and(|f| has(an.set, f));
         // The Hungarian syllable rule leaves out a suffix with no continuation classes (the
         // CLI's answers: `bab|bab|baata` from `ata` is right, from `ata/Z` wrong).
-        let tail = match (&c.syllables, an.sfx) {
+        let tail = match (&c.syllables, suffix) {
             (Some((_, vowels)), Some(r)) if self.set(r.cont).is_empty() => r.add.chars().filter(|ch| vowels.contains(ch)).count(),
             _ => 0,
         };
         let tail = u8::try_from(tail).unwrap_or(u8::MAX);
-        Some(Info { pos, marks, unmodified: an.sfx.is_none(), force, stem: an.stem, words, tail })
+        Some(Info { pos, marks, unmodified: suffix.is_none(), force, stem: an.stem, words, tail })
     }
 
     /// Every way `p` is a stem, or a stem with a prefix, one or two suffixes, or a prefix and a
@@ -451,9 +453,7 @@ impl AffixDict {
         }
         self.suffix_analyses(p, None, excluded, work, emit);
         let mut root = String::with_capacity(p.len() + 8);
-        let ends = std::iter::once(0).chain(p.char_indices().map(|(i, c)| i + c.len_utf8()));
-        for b in ends.take(self.max_pfx_chars + 1) {
-            let (Some(add), Some(rest)) = (p.get(..b), p.get(b..)) else { continue };
+        for (rest, add) in self.single_edge().splits(p).take(self.max_pfx_chars + 1) {
             if rest.is_empty() && !self.full_strip {
                 continue;
             }
@@ -464,9 +464,8 @@ impl AffixDict {
                     return;
                 }
                 root.clear();
-                root.push_str(&r.strip);
-                root.push_str(rest);
-                if !r.cond_matches(&root, false) {
+                self.single_edge().append_to(&mut root, rest, &r.strip);
+                if !r.cond_matches(&root, self.single_edge()) {
                     continue;
                 }
                 let (circ, needs) = (self.cont_holds(r, self.circumfix), self.cont_holds(r, self.need_affix));
@@ -488,14 +487,11 @@ impl AffixDict {
     /// (without a prefix) on a form of another suffix.
     fn suffix_analyses<'a>(&'a self, p: &str, pfx: Option<&'a Rule>, excluded: Excluded, work: &mut usize, emit: &mut impl FnMut(Analysis<'a>)) {
         let mut root = String::with_capacity(p.len() + 8);
-        let cuts = std::iter::once(p.len()).chain(p.char_indices().rev().map(|(i, _)| i).filter(|&i| i > 0 || self.full_strip));
-        for b in cuts.take(self.max_sfx_chars + 1) {
-            let (Some(base), Some(add)) = (p.get(..b), p.get(b..)) else { continue };
+        for (base, add) in self.chain_splits(p) {
             let Some(groups) = self.sfx_index.get(add) else { continue };
             for g in groups {
                 root.clear();
-                root.push_str(base);
-                root.push_str(&g.strip);
+                self.chain_edge().append_to(&mut root, base, &g.strip);
                 let rules = || g.rules.iter().filter_map(|&i| self.suffixes.get(i as usize));
                 for (stem, set) in self.part_stems(&root, excluded) {
                     for r in rules() {
@@ -503,7 +499,7 @@ impl AffixDict {
                         if *work > MAX_WORK {
                             return;
                         }
-                        if self.suffix_fits(r, set, pfx) && r.cond_matches(&root, true) {
+                        if self.suffix_fits(r, set, pfx) && r.cond_matches(&root, self.chain_edge()) {
                             emit(Analysis { stem, set, pfx, sfx: Some(r), inner: None });
                         }
                     }
@@ -515,7 +511,7 @@ impl AffixDict {
                         .outer_rules
                         .iter()
                         .filter_map(|&i| self.suffixes.get(i as usize))
-                        .filter(|r| !self.cont_holds(r, self.only_in_compound) && r.cond_matches(&root, true))
+                        .filter(|r| !self.cont_holds(r, self.only_in_compound) && r.cond_matches(&root, self.chain_edge()))
                         .collect();
                     *work += outers.len();
                     if !outers.is_empty() {
@@ -549,14 +545,11 @@ impl AffixDict {
     /// whose continuation classes hold that outer suffix's flag.
     fn inner_analyses<'a>(&'a self, form: &str, outers: &[&'a Rule], excluded: Excluded, work: &mut usize, emit: &mut impl FnMut(Analysis<'a>)) {
         let mut root = String::with_capacity(form.len() + 8);
-        let cuts = std::iter::once(form.len()).chain(form.char_indices().rev().map(|(i, _)| i).filter(|&i| i > 0 || self.full_strip));
-        for b in cuts.take(self.max_sfx_chars + 1) {
-            let (Some(base), Some(add)) = (form.get(..b), form.get(b..)) else { continue };
+        for (base, add) in self.chain_splits(form) {
             let Some(groups) = self.sfx_index.get(add) else { continue };
             for g in groups.iter().filter(|g| !g.cont_rules.is_empty()) {
                 root.clear();
-                root.push_str(base);
-                root.push_str(&g.strip);
+                self.chain_edge().append_to(&mut root, base, &g.strip);
                 for (stem, set) in self.part_stems(&root, excluded) {
                     for r in g.cont_rules.iter().filter_map(|&i| self.suffixes.get(i as usize)) {
                         *work += 1;
@@ -566,7 +559,7 @@ impl AffixDict {
                         if !has(set, r.flag)
                             || self.cont_holds(r, self.circumfix)
                             || self.cont_holds(r, self.only_in_compound)
-                            || !r.cond_matches(&root, true)
+                            || !r.cond_matches(&root, self.chain_edge())
                         {
                             continue;
                         }

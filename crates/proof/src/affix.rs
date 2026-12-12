@@ -1,9 +1,8 @@
 //! Hunspell-style affix dictionaries — the subset the SJP.PL Polish dictionary (`pl_PL`) uses.
 //!
-//! A word is correct when it is a stem, a stem with one suffix, a stem with one prefix, or a stem
-//! with a prefix and a suffix that both allow cross products; each rule applies only to stems
-//! carrying its flag and ending (suffixes) or starting (prefixes) as its condition says. Highly
-//! inflected languages store millions of forms this way in a few hundred thousand stems: the
+//! Affix rules apply at the start (prefixes) or end (suffixes) of a stem or derived form.
+//! The stem or a continuation class supplies each rule's flag. Combining opposite sides
+//! requires cross permission. Highly inflected languages store millions of forms this way in a few hundred thousand stems: the
 //! Polish dictionary's ~350k stems and ~7,500 rules accept ~4.5 million forms.
 //!
 //! The rules and stems come from a Hunspell `.aff`/`.dic` pair ([`AffixDict::from_hunspell`]),
@@ -15,7 +14,8 @@
 //! (`FLAG long`) and numeric flags (`FLAG num`: comma-separated numbers from 0 to 65,535), up to
 //! 65,536 distinct flags in all ([`FlagMode`]), flag aliases (`AF`: a number standing for a set of
 //! flags), `PFX`/`SFX` with strip, append and condition (`.`, letters, `[abc]`, `[^abc]`), cross
-//! products, continuation classes on suffixes (at most two suffixes in a row, as in Hunspell),
+//! products, continuation classes on up to two suffixes (two prefixes and one suffix
+//! instead with `COMPLEXPREFIXES`),
 //! `FORBIDDENWORD`, `NOSUGGEST`, `KEEPCASE` (the stem is a word only in its own letter case),
 //! `NEEDAFFIX`, `CIRCUMFIX`, `FULLSTRIP`, `CHECKSHARPS` (German `SS` for `ß` in capitals), input conversion (`ICONV`: ligatures such as `ﬁ` read as
 //! `fi`), output conversion of suggestions (`OCONV`) and ignored characters (`IGNORE`), and the
@@ -27,7 +27,7 @@
 //! `COMPOUNDBEGIN`/`MIDDLE`/`END`, `COMPOUNDPERMITFLAG`, `COMPOUNDFORBIDFLAG`, `COMPOUNDWORDMAX`,
 //! the `CHECKCOMPOUND…` checks, `FORCEUCASE`…): see `compound`.
 //! Morphological data (`AM` aliases, the fields after a stem) is skipped. Rejected: the other
-//! directives that change which words are correct (`COMPLEXPREFIXES`, `COMPOUNDMORESUFFIXES`…).
+//! directives that change which words are correct (`PSEUDOROOT`…).
 //!
 //! Each distinct flag gets a dense `u16` id; a stem's flags and a rule's continuation classes are
 //! a sorted set of ids, interned once in a flat table, so membership is a binary search in a few
@@ -104,7 +104,7 @@ const FLAG_TEXT_PER_FLAG: usize = 6;
 const MAX_DISTINCT_FLAGS: usize = 1 << 16;
 
 /// Directives that change which words are correct in ways this engine doesn't implement.
-const UNSUPPORTED: &[&str] = &["COMPLEXPREFIXES", "PSEUDOROOT"];
+const UNSUPPORTED: &[&str] = &["PSEUDOROOT"];
 
 /// Most `COMPOUNDRULE` patterns kept, and most tokens in one: a hostile `.aff` can't make a
 /// compound check cost more than a few thousand stem lookups per word.
@@ -128,11 +128,11 @@ const MAX_SUGGEST_SIMPLE_WORK: usize = 1 << 13;
 const MAX_SUGGEST_STEPS: usize = 1 << 25;
 /// Most homonyms of one stem kept apart ([`AffixDict::homonyms`]); past it their flags count merged.
 const MAX_HOMONYMS: usize = 16;
-/// How many suffixes a word may carry in a row through continuation classes (`work` +
+/// How many affixes a word may carry on the chainable side through continuation classes (`work` +
 /// `able/B` + `s` → `workables` is two). Hunspell strips at most two suffixes, so a third
 /// chained suffix is not a word; the bound also keeps hostile input from walking deep recursions.
 const MAX_CHAIN: u8 = 2;
-/// How many suffixes may sit under the outermost one: the depth `form_has_flag` walks.
+/// How many affixes may sit under the outermost one: the depth `form_has_flag` walks.
 const INNER_CHAIN: u8 = MAX_CHAIN - 1;
 /// Most `ss` pairs of a word in capitals that CHECKSHARPS reads as `ß` (each combination is tried:
 /// at most 31 variants).
@@ -158,13 +158,72 @@ struct Rule {
     cond_text: Box<str>,
 }
 
+/// The indexes use Hunspell's ordinary roles: "suffix" is the chainable
+/// side and "prefix" the single side. COMPLEXPREFIXES exchanges those
+/// roles. Keep text, conditions and public stem searches in reading order.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Edge {
+    Left,
+    Right,
+}
+
+impl Edge {
+    /// (remaining text, affix), shortest affix first, including the empty one.
+    fn splits(self, word: &str) -> impl Iterator<Item = (&str, &str)> {
+        let mut chars = word.char_indices();
+        let start = if self == Self::Left { 0 } else { word.len() };
+        std::iter::once(start)
+            .chain(std::iter::from_fn(move || match self {
+                Self::Left => chars.next().map(|(i, c)| i + c.len_utf8()),
+                Self::Right => chars.next_back().map(|(i, _)| i),
+            }))
+            .filter_map(move |i| {
+                let (left, right) = word.split_at_checked(i)?;
+                Some(if self == Self::Left { (right, left) } else { (left, right) })
+            })
+    }
+
+    fn strip<'a>(self, word: &'a str, affix: &str) -> Option<&'a str> {
+        match self {
+            Self::Left => word.strip_prefix(affix),
+            Self::Right => word.strip_suffix(affix),
+        }
+    }
+
+    fn append_to(self, out: &mut String, base: &str, affix: &str) {
+        let (left, right) = if self == Self::Left { (affix, base) } else { (base, affix) };
+        out.push_str(left);
+        out.push_str(right);
+    }
+
+    fn joined(self, base: &str, affix: &str) -> String {
+        let mut out = String::with_capacity(base.len() + affix.len());
+        self.append_to(&mut out, base, affix);
+        out
+    }
+}
+
+impl AffixDict {
+    fn chain_edge(&self) -> Edge {
+        if self.complex_prefixes { Edge::Left } else { Edge::Right }
+    }
+
+    fn single_edge(&self) -> Edge {
+        if self.complex_prefixes { Edge::Right } else { Edge::Left }
+    }
+
+    fn chain_splits<'a>(&self, word: &'a str) -> impl Iterator<Item = (&'a str, &'a str)> {
+        self.chain_edge().splits(word).take(self.max_sfx_chars + 1).filter(|(base, _)| !base.is_empty() || self.full_strip)
+    }
+}
+
 impl Rule {
     /// Does `root` end (suffix rule) or start (prefix rule) as the condition says?
-    fn cond_matches(&self, root: &str, suffix: bool) -> bool {
+    fn cond_matches(&self, root: &str, edge: Edge) -> bool {
         if self.cond.is_empty() {
             return true;
         }
-        if suffix {
+        if edge == Edge::Right {
             let mut it = root.chars().rev();
             self.cond.iter().rev().all(|c| it.next().is_some_and(|x| c.matches(x)))
         } else {
@@ -215,7 +274,9 @@ pub struct AffixDict {
     /// Per flag id: whether some rule's continuation classes hold it, so that a form (not only
     /// a stem) can carry it.
     cont_flag: Vec<bool>,
+    /// Single side (physical suffixes in COMPLEXPREFIXES mode).
     prefixes: Vec<Rule>,
+    /// Chainable side (physical prefixes in COMPLEXPREFIXES mode).
     suffixes: Vec<Rule>,
     /// Appended string → groups of suffix rules by stripped string.
     sfx_index: FxMap<Box<str>, Vec<SfxGroup>>,
@@ -235,6 +296,8 @@ pub struct AffixDict {
     /// `CIRCUMFIX`: a prefix or suffix carrying it in its continuation classes is only valid
     /// together with a suffix or prefix that carries it too.
     circumfix: Option<u16>,
+    /// `COMPLEXPREFIXES`: index prefixes on the chainable side.
+    complex_prefixes: bool,
     /// `FULLSTRIP`: an affix may strip (and so replace) a whole stem.
     full_strip: bool,
     /// `CHECKSHARPS`: in a word in capitals, `SS` may stand for `ß` (`STRASSE` for `Straße`), and
