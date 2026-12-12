@@ -5,6 +5,9 @@
 //! (`0x7010` tone-curve thresholds, `0x7310` black levels, `0x7313` WB levels, `0x74c7/0x74c8` crop, `0x7031`–`0x7037`
 //! lens-correction tables: see [`crate::arw_lens`] for the ILCE-7RM4A and [`crate::arw_lens_rm6`] for the ILCE-7RM6).
 //!
+//! Differential ARW (type 3, compression 32767): linear 12-bit differences, see
+//! `docs/sony-differential.md`. Black comes from the SR2SubIFD, falling back to zero.
+//!
 //! ARW2, as described in the paper:
 //! 1. Sensor values are tone-mapped to 11-bit codes by a five-segment piecewise-linear curve whose step doubles at
 //!    each threshold; the thresholds are recorded in the file (`0x7010`). We invert it: code `c` indexes the curve at
@@ -44,6 +47,8 @@
 //! frames hold one 2×2 CFA cell per four-component sample ([`read_quad_tiles`]). Other lossless-JPEG layouts go
 //! through the generic TIFF path.
 
+mod legacy;
+
 use crate::arw6;
 use crate::lens_metadata::SonyLensGeometry;
 use crate::tiffraw::{Packing, check_image, decode_groups, read_image_in};
@@ -56,6 +61,7 @@ use craft_tiff::tags::{self as t, photometric};
 use craft_tiff::{Ifd, Tiff, makernote};
 use rayon::prelude::*;
 
+const RAW_FILE_TYPE: u16 = 0x7000;
 const TONE_CURVE: u16 = 0x7010;
 const BLACK_LEVEL: u16 = 0x7310;
 const WB_RGGB: u16 = 0x7313;
@@ -508,6 +514,18 @@ fn sr2_black(sr2: &crate::sr2::SubIfd) -> Option<f32> {
     }
 }
 
+/// The 14-bit plausibility floor in sr2_black would discard the small
+/// pedestals recorded for differential 12-bit samples (0 or 4 in the corpus).
+fn differential_black(sr2: &crate::sr2::SubIfd) -> Option<BlackLevel> {
+    let v = sr2.shorts(BLACK_LEVEL)?;
+    (v.len() == 4 && v.iter().all(|x| (0.0..=255.0).contains(x))).then(|| BlackLevel {
+        repeat_rows: 2,
+        repeat_cols: 2,
+        values: v.into_iter().map(|x| x as f32).collect(),
+        ..Default::default()
+    })
+}
+
 /// The DSC-R1's as-shot gains `[R/G, 1, B/G]` from `0x7303` (G, R, B, G), when plausible.
 fn sr2_old_wb(sr2: &crate::sr2::SubIfd) -> Option<[f32; 3]> {
     let v = sr2.shorts(SR2_OLD_WB).filter(|v| v.len() == 4 && v.iter().all(|&x| x > 0.0))?;
@@ -581,8 +599,8 @@ fn recorded_rect(raw: &Ifd, origin: u16, size: u16) -> Option<Rect> {
 /// default crop when the raw IFD has one, else the image size the camera records (see [`recorded_size_crop`]).
 ///
 /// `centred` places that recorded-size window in the middle of the frame (on even offsets, keeping the CFA phase)
-/// instead of at the left: the packed 12-bit frame (DSLR-A900) has no padding at either edge, and its camera JPEG
-/// is centred on the frame.
+/// instead of at the left. Packed 12-bit and type 3 differential frames have scene
+/// content at both edges and near-centred camera previews.
 fn default_crop(raw: &Ifd, mn: Option<&makernote::MakerNote>, exif_size: Option<(u64, u64)>, w: usize, h: usize, centred: bool) -> Rect {
     let full = Rect::new(0, 0, w, h);
     if let Some(crop) = dng_default_crop(raw, w, h) {
@@ -643,6 +661,35 @@ fn declared_arw2_curve(raw: &Ifd, compression: u16, one_byte_per_sample: bool) -
     Ok(curve)
 }
 
+fn black_level<'a>(
+    raw: &Ifd,
+    sr2: impl Fn() -> Option<&'a crate::sr2::SubIfd>,
+    linear_rgb: bool,
+    differential: bool,
+    scale_bits: u32,
+    curve_black: Option<f32>,
+) -> (BlackLevel, crate::LevelSource) {
+    let default_black = curve_black.unwrap_or(if scale_bits >= 14 { 512.0 } else { 128.0 });
+    match raw.f64s(BLACK_LEVEL).as_deref() {
+        Some(v) if linear_rgb && !v.is_empty() => {
+            (BlackLevel::uniform((v.iter().sum::<f64>() / v.len() as f64) as f32 + YCBCR_OFFSET), crate::LevelSource::Metadata)
+        }
+        Some([a, b, c, d]) => (
+            BlackLevel { repeat_rows: 2, repeat_cols: 2, values: vec![*a as f32, *b as f32, *c as f32, *d as f32], ..Default::default() },
+            crate::LevelSource::Metadata,
+        ),
+        _ if differential => match sr2().and_then(differential_black) {
+            Some(b) => (b, crate::LevelSource::Metadata),
+            None => (BlackLevel::uniform(0.0), crate::LevelSource::Fallback),
+        },
+        _ if linear_rgb => (BlackLevel::uniform(default_black + YCBCR_OFFSET), crate::LevelSource::Fallback),
+        _ => match (scale_bits >= 14).then(|| sr2().and_then(sr2_black)).flatten() {
+            Some(b) => (BlackLevel::uniform(b), crate::LevelSource::Metadata),
+            None => (BlackLevel::uniform(default_black), curve_black.map_or(crate::LevelSource::Fallback, |_| crate::LevelSource::Metadata)),
+        },
+    }
+}
+
 pub(crate) fn decode(bytes: &[u8], mode: Mode, limits: &Limits) -> Result<RawImage> {
     let tiff = Tiff::parse(bytes)?;
     let ifd0 = tiff.ifds.first().ok_or_else(|| RawError::Corrupt("TIFF without IFDs".into()))?;
@@ -653,16 +700,27 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode, limits: &Limits) -> Result<RawIma
     let samples = crate::checked_pixel_count(w as u64, h as u64).ok_or(RawError::Limit("image too large"))?;
     let bits = info.bits() as u32;
     let linear_rgb = info.compression == 7 && info.photometric == photometric::YCBCR;
+    let differential = info.compression == 32767 && raw.u64(RAW_FILE_TYPE) == Some(3);
+    if differential && samples > limits.samples() as u64 {
+        return Err(RawError::Limit("Sony image too large"));
+    }
     let chunks = info.chunks(bytes.len() as u64);
     let strip_len = chunks.iter().fold(0u64, |a, c| a.saturating_add(c.len));
-    // The row-per-w-bytes (ARW2) layout stores exactly one byte per pixel in a single strip; all 108 such files in the test
-    // archive measure exactly width x height. A200/A230/A350 files carry a strip 4-23 % larger than that (and A290/A390 one
-    // smaller), which is a different packing, so they are refused rather than read with the wrong layout.
-    let one_byte_per_sample = chunks.len() == 1 && strip_len == samples;
+    // Type 3 is variable length and may coincide with a fixed-size layout.
+    // Its differences already reconstruct linear 12-bit samples even when
+    // the file also contains ARW2 tone curve tags.
+    let one_byte_per_sample = !differential && chunks.len() == 1 && strip_len == samples;
     let declared_curve = declared_arw2_curve(raw, info.compression, one_byte_per_sample)?;
-    let packed12 = info.compression == 32767 && is_packed12(&info, chunks.len(), strip_len);
+    let packed12 = !differential && info.compression == 32767 && is_packed12(&info, chunks.len(), strip_len);
     let (data, out_bits) = match info.compression {
         7 if linear_rgb => (RawData::U16(read_ycbcr_tiles(bytes, &info, raw, mode, limits)?), 14),
+        32767 if differential => {
+            let [strip] = chunks.as_slice() else {
+                return Err(RawError::Corrupt("expected one Sony difference strip".into()));
+            };
+            let src = chunk_bytes(bytes, strip).ok_or_else(|| RawError::Corrupt("raw strip outside file".into()))?;
+            (RawData::U16(legacy::decode(src, &info, mode)?), 12)
+        }
         32767 if one_byte_per_sample && mode == Mode::Header => {
             chunk_bytes(bytes, &chunks[0]).ok_or_else(|| RawError::Corrupt("raw strip outside file".into()))?;
             (RawData::U16(Vec::new()), 14)
@@ -701,7 +759,7 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode, limits: &Limits) -> Result<RawIma
             });
             (RawData::U16(data), 12)
         }
-        32767 => return Err(RawError::Unsupported("Sony ARW version 1 / packed compressed variant (raw strip is not one byte per pixel)".into())),
+        32767 => return Err(RawError::Unsupported("unknown Sony packed compressed variant".into())),
         7 if is_quad_tiled(bytes, &info) => match mode {
             Mode::Full => (RawData::U16(read_quad_tiles(bytes, &info, limits)?), bits),
             Mode::Header => {
@@ -744,24 +802,10 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode, limits: &Limits) -> Result<RawIma
     let curve_black = (info.compression == 32767 && one_byte_per_sample)
         .then(|| declared_curve.as_ref().and_then(|curve| code_curve(curve).get(256).copied()).map(f32::from))
         .flatten();
-    let default_black = curve_black.unwrap_or(if scale_bits >= 14 { 512.0 } else { 128.0 });
     // the decrypted SR2SubIFD, read once and only when a plain black level or white balance is missing
     let sr2_cell = std::cell::OnceCell::new();
     let sr2 = || sr2_cell.get_or_init(|| crate::sr2::SubIfd::read(bytes, ifd0, tiff.order)).as_ref();
-    let (black, black_source) = match raw.f64s(BLACK_LEVEL).as_deref() {
-        Some(v) if linear_rgb && !v.is_empty() => {
-            (BlackLevel::uniform((v.iter().sum::<f64>() / v.len() as f64) as f32 + YCBCR_OFFSET), crate::LevelSource::Metadata)
-        }
-        Some([a, b, c, d]) => (
-            BlackLevel { repeat_rows: 2, repeat_cols: 2, values: vec![*a as f32, *b as f32, *c as f32, *d as f32], ..Default::default() },
-            crate::LevelSource::Metadata,
-        ),
-        _ if linear_rgb => (BlackLevel::uniform(default_black + YCBCR_OFFSET), crate::LevelSource::Fallback),
-        _ => match (scale_bits >= 14).then(|| sr2().and_then(sr2_black)).flatten() {
-            Some(b) => (BlackLevel::uniform(b), crate::LevelSource::Metadata),
-            None => (BlackLevel::uniform(default_black), curve_black.map_or(crate::LevelSource::Fallback, |_| crate::LevelSource::Metadata)),
-        },
-    };
+    let (black, black_source) = black_level(raw, sr2, linear_rgb, differential, scale_bits, curve_black);
     // ARW6 samples are in 2 x 14-bit units, so the file's 14-bit levels double; without the tag the white is the
     // 14-bit white in those units, 2 x 16383
     let unit = if info.compression == 32766 { 2.0 } else { 1.0 };
@@ -771,6 +815,7 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode, limits: &Limits) -> Result<RawIma
         let tag = raw.f64(t::WHITE_LEVEL).map(|v| v as f32 * unit).filter(|v| *v > 0.0);
         match (tag, info.compression) {
             (Some(v), _) => (v, crate::LevelSource::Metadata),
+            (None, _) if differential => (4095.0, crate::LevelSource::Fallback),
             (None, 32766) => (32766.0, crate::LevelSource::Fallback),
             (None, _) => crate::shared::white_from_data_sourced(samples, scale_bits),
         }
@@ -792,7 +837,7 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode, limits: &Limits) -> Result<RawIma
         (Some([x, y]), Some([cw, ch])) if *cw > 0 && *ch > 0 => Rect::new(*x as usize, *y as usize, *cw as usize, *ch as usize).clipped(w, h),
         _ => {
             let exif_size = tiff.exif().and_then(|e| Some((e.u64(t::PIXEL_X_DIMENSION)?, e.u64(t::PIXEL_Y_DIMENSION)?)));
-            let crop = default_crop(raw, mn.as_ref(), exif_size, w, h, packed12);
+            let crop = default_crop(raw, mn.as_ref(), exif_size, w, h, packed12 || differential);
             // no crop from any other source: the old SR2SubIFD's
             if crop == Rect::new(0, 0, w, h) { sr2().and_then(|s| sr2_old_crop(s, w, h)).unwrap_or(crop) } else { crop }
         }
@@ -1584,6 +1629,17 @@ mod tests {
     /// [`sr2_black`] on the encrypted `SR2SubIFD` bytes `block`, which start at file offset `start`.
     fn sr2_black_in(block: &[u8], start: usize, order: craft_tiff::ByteOrder) -> Option<f32> {
         sr2_black(&crate::sr2::SubIfd::decrypt(block, start, order))
+    }
+
+    #[test]
+    fn differential_black_preserves_small_levels_only_on_the_12_bit_path() {
+        let start = 37584;
+        for level in [0, 4, 65535] {
+            let block = sr2_block(start, 27152, BLACK_LEVEL, 2166, [level; 4], None);
+            let sub = crate::sr2::SubIfd::decrypt(&block, start, craft_tiff::ByteOrder::Little);
+            assert_eq!(sr2_black(&sub), None);
+            assert_eq!(differential_black(&sub).map(|b| b.values), (level != 65535).then(|| vec![f32::from(level); 4]));
+        }
     }
 
     #[test]
